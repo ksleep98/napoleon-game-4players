@@ -12,6 +12,7 @@ import type { Card, GameState, Player, Suit, Trick } from '@/types/game'
 import {
   isPresumedAlly,
   isPresumedNapoleonTeam,
+  isViewerOnNapoleonTeam,
 } from './strategies/adjutantInference'
 import {
   evaluateAdjutantStrategy,
@@ -75,6 +76,11 @@ import {
   shouldInterventWithTrump,
   shouldLeadWithTrump,
 } from './strategies/trumps'
+import {
+  restrictLeadCandidatesByTurnOrder,
+  selectFollowCardByTurnOrder,
+  selectLeadCardToDrawFaceCards,
+} from './strategies/turnOrder'
 import type { HandComposition } from './strategies/types'
 import {
   analyzeVoidCreation,
@@ -205,7 +211,7 @@ export function selectBestStrategicCard(
  * リードカード選択戦略
  */
 function selectLeadingCard(
-  playableCards: Card[],
+  legalCards: Card[],
   gameState: GameState,
   player: Player
 ): Card {
@@ -229,7 +235,7 @@ function selectLeadingCard(
     if (player.isNapoleon || player.isAdjutant) {
       // ナポレオンチーム: 勝利確定の場合、最弱カードでリード（手札温存）
       if (endgameInfo.canSecureNapoleonVictory) {
-        return playableCards.sort(
+        return legalCards.sort(
           (a, b) =>
             getCardStrengthSafe(a, gameState) -
             getCardStrengthSafe(b, gameState)
@@ -238,7 +244,7 @@ function selectLeadingCard(
     } else {
       // 連合軍: 勝利確定の場合、最弱カードでリード
       if (endgameInfo.canSecureAllianceVictory) {
-        return playableCards.sort(
+        return legalCards.sort(
           (a, b) =>
             getCardStrengthSafe(a, gameState) -
             getCardStrengthSafe(b, gameState)
@@ -246,6 +252,14 @@ function selectLeadingCard(
       }
     }
   }
+
+  // 手番ルール（パターン7）: 連合軍でナポレオンが4番手なら、絵札を含むスートの
+  // リードを避ける。終盤の勝利確定（上の最弱リード）より後ろに置き、候補を絞るだけ。
+  const { cards: playableCards } = restrictLeadCandidatesByTurnOrder(
+    legalCards,
+    gameState,
+    player
+  )
 
   // 🔧 改善: 保守的プレイの場合、弱いカードで探る
   if (playConservatively) {
@@ -344,6 +358,21 @@ function selectLeadingCard(
         }
       }
     }
+  }
+
+  // 手番ルール（パターン6）: ナポレオン側で2番手が味方なら、味方が上を取れそうな
+  // スートで絵札を引き出すリード。保守的/攻撃的の既存判断は崩さず、通常プレイ時のみ。
+  if (
+    player.isNapoleon ||
+    player.isAdjutant ||
+    isViewerOnNapoleonTeam(gameState, player.id)
+  ) {
+    const drawLead = selectLeadCardToDrawFaceCards(
+      playableCards,
+      gameState,
+      player
+    )
+    if (drawLead) return drawLead.card
   }
 
   // 🔧 通常プレイ: 戦略的なスートを選択
@@ -709,6 +738,32 @@ function selectFollowingCard(
         }
       }
     }
+  }
+
+  // 手番ルール（パターン1〜5・8・9）。特殊カード・終盤ブロック・副官呼びへの応答
+  // （副官が実際に取れるとき）より後ろに置き、それらを上書きしない。
+  const answersAdjutantCall =
+    player.isAdjutant &&
+    canWinTrick &&
+    (() => {
+      const tactics = evaluateAdjutantTactics(
+        playableCards,
+        currentTrick,
+        gameState,
+        requirements,
+        player.hand
+      )
+      return tactics.shouldAnswerAdjutantCall && !!tactics.adjutantCallCard
+    })()
+  if (!answersAdjutantCall) {
+    const turnOrderDecision = selectFollowCardByTurnOrder({
+      playableCards,
+      currentTrick,
+      gameState,
+      player,
+      playAggressively,
+    })
+    if (turnOrderDecision) return turnOrderDecision.card
   }
 
   // 勝てない場合は最弱カードを出す（役割に応じて戦略を変える）
