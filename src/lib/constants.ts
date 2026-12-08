@@ -237,6 +237,50 @@ export const TEAM_STANCES = {
   UNKNOWN: 'unknown', // どちらとも言えない
 } as const
 
+// 手番（座席順）を意識した AI 判断のパターン番号（src/lib/ai/strategies/turnOrder.ts）。
+// どのパターンが発火したかを追えるよう、判断結果に載せて返す。
+export const TURN_ORDER_PATTERNS = {
+  // フォロー時（2〜4番手）
+  DUMP_FACE_TO_ALLY: 1, // 後ろが全員味方・今は味方が勝ち → 絵札を流す
+  WIN_CHEAPLY_BEHIND_ALLIES: 2, // 後ろが全員味方・今は敵が勝ち → 最弱の勝ち札で取る
+  COVER_OR_DISCARD_ALLY_WINNING: 3, // 後ろに敵・今は味方が勝ち → 確保 or 弱い札を捨てる
+  WIN_SAFELY_OR_DISCARD: 4, // 後ろに敵・今は敵が勝ち → 確実に勝てる札のみ取る
+  UNKNOWN_AS_ENEMY: 5, // 後ろの「不明」は敵として扱う（1〜4 の分類に反映）
+  // リード時（1番手）
+  LEAD_TO_DRAW_FACE_CARDS: 6, // ナポレオン側・2番手が味方 → 絵札を引き出すリード
+  AVOID_FACE_SUIT_LEAD: 7, // 連合軍・ナポレオンが4番手 → 絵札を含むスートのリードを避ける
+  // リード権（フォロー時に勝てる札があるとき）
+  SKIP_LEAD_RIGHT: 8, // 味方の後ろに敵が2人残る → リード権を取りにいかない
+  TAKE_LEAD_RIGHT: 9, // 味方が4番手になる → リード権を取りにいく
+} as const
+
+export type TurnOrderPattern =
+  (typeof TURN_ORDER_PATTERNS)[keyof typeof TURN_ORDER_PATTERNS]
+
+// 「自分が勝って次をリードしたとき」の座席順から見たリード権の価値
+export const LEAD_RIGHT_VALUES = {
+  POSITIVE: 'positive', // 味方が最後（4番手）になる → 価値が高い
+  NEGATIVE: 'negative', // 味方の後ろに敵が2人残る → 価値が低い
+  NEUTRAL: 'neutral',
+} as const
+
+export type LeadRightValue =
+  (typeof LEAD_RIGHT_VALUES)[keyof typeof LEAD_RIGHT_VALUES]
+
+// 手番判断の数値（控えめに保つ。既存の AI 閾値は変更しない）
+export const TURN_ORDER_THRESHOLDS = {
+  // この枚数以下の絵札しか場に無いトリックは「絵札が少ない」とみなし、
+  // リード権の価値だけで取る/見送るを決めてよい
+  LOW_FACE_CARD_TRICK_MAX: 1,
+  // 味方の勝ち札を強い札でかぶせて確保する価値があるトリックの最低絵札数
+  COVER_MIN_FACE_CARDS_IN_TRICK: 1,
+  // 絵札を引き出すリードの対象スートに必要な、未出の絵札の最低枚数
+  LEAD_SUIT_MIN_REMAINING_FACE_CARDS: 2,
+  // 次リード時の座席（リード者を1番手としたときの 2 / 4 番手）
+  SECOND_SEAT: 2,
+  LAST_SEAT: 4,
+} as const
+
 // Game room status constants
 export const GAME_ROOM_STATUS = {
   WAITING: 'waiting',
