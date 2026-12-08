@@ -4,6 +4,7 @@
  */
 
 import type { Card, GameState, Player, Suit, Trick } from '@/types/game'
+import { isPresumedAlly } from './adjutantInference'
 import { getCardStrengthSafe } from './helpers'
 import type {
   CardCountingInfo,
@@ -292,26 +293,13 @@ export function buildSignalHistory(
  * ナポレオンチーム vs 連合軍でパートナーを判別
  */
 function identifyPartners(player: Player, gameState: GameState): Player[] {
-  const partners: Player[] = []
-
-  if (player.isNapoleon) {
-    // ナポレオンのパートナーは副官
-    const adjutant = gameState.players.find((p) => p.isAdjutant)
-    if (adjutant) partners.push(adjutant)
-  } else if (player.isAdjutant) {
-    // 副官のパートナーはナポレオン
-    const napoleon = gameState.players.find((p) => p.isNapoleon)
-    if (napoleon) partners.push(napoleon)
-  } else {
-    // 連合軍：ナポレオンと副官以外のプレイヤー全員
-    for (const p of gameState.players) {
-      if (p.id !== player.id && !p.isNapoleon && !p.isAdjutant) {
-        partners.push(p)
-      }
-    }
-  }
-
-  return partners
+  // ナポレオン → 副官、副官 → ナポレオン、連合軍 → 他の連合軍。
+  // 未公開の副官はマスク済みビューで isAdjutant=false になっているため、
+  // フラグではなく閲覧者視点の推定（確定 or 推定）で味方を判定する。
+  // 正体不明のプレイヤーのプレイはシグナルとして解読しない。
+  return gameState.players.filter(
+    (p) => p.id !== player.id && isPresumedAlly(gameState, player.id, p.id)
+  )
 }
 
 /**

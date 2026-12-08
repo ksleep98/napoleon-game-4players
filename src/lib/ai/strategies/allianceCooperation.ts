@@ -5,6 +5,11 @@
 
 import type { Card, GameState, Player, Suit, Trick } from '@/types/game'
 import {
+  isPresumedAlliance,
+  isPresumedAlly,
+  isPresumedNapoleonTeam,
+} from './adjutantInference'
+import {
   calculateGameProgress,
   getCardStrengthSafe,
   getLowestWinningCard,
@@ -45,9 +50,11 @@ export function evaluateAllianceCooperation(
     cooperationBonus: 0,
   }
 
-  // パートナーを特定（連合軍：ナポレオンと副官以外）
+  // パートナーを特定（連合軍：ナポレオンと副官以外）。
+  // 未公開の副官は isAdjutant=false で届くため、フラグではなく推定で判定する。
+  // 正体不明のプレイヤーはパートナーに数えない。
   const partners = gameState.players.filter(
-    (p) => p.id !== player.id && !p.isNapoleon && !p.isAdjutant
+    (p) => p.id !== player.id && isPresumedAlly(gameState, player.id, p.id)
   )
 
   if (partners.length === 0) {
@@ -58,11 +65,17 @@ export function evaluateAllianceCooperation(
   const partnerSignals = extractPartnerSignals(player, gameState, cardCounting)
 
   // 勝利要件を計算
-  const requirements = calculateWinningRequirements(gameState)
+  const requirements = calculateWinningRequirements(gameState, player.id)
 
   // 1. ブロッキング戦略の判断
   if (
-    shouldBlockNapoleon(currentTrick, gameState, requirements, partnerSignals)
+    shouldBlockNapoleon(
+      currentTrick,
+      gameState,
+      requirements,
+      partnerSignals,
+      player.id
+    )
   ) {
     const blockingCard = coordinateBlockingStrategy(
       playableCards,
@@ -98,10 +111,8 @@ export function evaluateAllianceCooperation(
         currentTrick,
         gameState,
         player.hand,
-        (playerId) => {
-          const owner = gameState.players.find((p) => p.id === playerId)
-          return owner ? !owner.isNapoleon && !owner.isAdjutant : false
-        }
+        // 正体不明のプレイヤーは味方に数えない（未公開の副官かもしれない）
+        (playerId) => isPresumedAlly(gameState, player.id, playerId)
       )
         ? candidate
         : null
@@ -175,12 +186,14 @@ export function shouldBlockNapoleon(
   currentTrick: Trick,
   gameState: GameState,
   requirements: WinningRequirements,
-  partnerSignals: Signal[]
+  partnerSignals: Signal[],
+  viewerId?: string
 ): boolean {
   // 1. ナポレオンチームが現在トリックで勝っているか
   const napoleonOrAdjutantWinning = isNapoleonTeamWinning(
     currentTrick,
-    gameState
+    gameState,
+    viewerId
   )
 
   if (!napoleonOrAdjutantWinning) {
@@ -235,11 +248,11 @@ export function shouldBlockNapoleon(
 export function shouldLetPartnerWin(
   currentTrick: Trick,
   gameState: GameState,
-  _player: Player,
+  player: Player,
   partnerSignals: Signal[]
 ): boolean {
   // 1. 味方（連合軍）が現在勝っているか
-  if (!isAllianceWinning(currentTrick, gameState)) {
+  if (!isAllianceWinning(currentTrick, gameState, player.id)) {
     return false // 味方が勝っていない場合、渡す必要なし
   }
 
@@ -536,7 +549,8 @@ function selectSignalCard(
  */
 function isNapoleonTeamWinning(
   currentTrick: Trick,
-  gameState: GameState
+  gameState: GameState,
+  viewerId?: string
 ): boolean {
   if (currentTrick.cards.length === 0) return false
 
@@ -545,9 +559,14 @@ function isNapoleonTeamWinning(
   if (!winner) return false
 
   const napoleon = gameState.players.find((p) => p.isNapoleon)
-  const adjutant = gameState.players.find((p) => p.isAdjutant)
-
   if (!napoleon) return false
+
+  // 閲覧者が分かる場合は、確定副官に加えて推定副官もナポレオン側として扱う
+  if (viewerId !== undefined) {
+    return isPresumedNapoleonTeam(gameState, viewerId, winner.playerId)
+  }
+
+  const adjutant = gameState.players.find((p) => p.isAdjutant)
 
   return (
     winner.playerId === napoleon.id ||
@@ -558,17 +577,18 @@ function isNapoleonTeamWinning(
 /**
  * 連合軍が現在勝っているか
  */
-function isAllianceWinning(currentTrick: Trick, gameState: GameState): boolean {
+function isAllianceWinning(
+  currentTrick: Trick,
+  gameState: GameState,
+  viewerId: string
+): boolean {
   if (currentTrick.cards.length === 0) return false
 
   const winner = getCurrentTrickWinner(currentTrick, gameState)
   if (!winner) return false
 
-  const player = gameState.players.find((p) => p.id === winner.playerId)
-
-  if (!player) return false
-
-  return !player.isNapoleon && !player.isAdjutant
+  // 正体不明のプレイヤーが勝っている場合は「味方が勝っている」とみなさない
+  return isPresumedAlliance(gameState, viewerId, winner.playerId)
 }
 
 /**
@@ -650,16 +670,14 @@ interface WinningRequirements {
 }
 
 function calculateWinningRequirements(
-  gameState: GameState
+  gameState: GameState,
+  viewerId: string
 ): WinningRequirements {
   const totalFaceCards = 13
   const napoleonTarget = gameState.napoleonDeclaration?.targetTricks || 8
 
   let napoleonTeamFaceCards = 0
   let allianceTeamFaceCards = 0
-
-  const napoleon = gameState.players.find((p) => p.isNapoleon)
-  const adjutant = gameState.players.find((p) => p.isAdjutant)
 
   for (const trick of gameState.tricks) {
     const winner = trick.winnerPlayerId
@@ -669,7 +687,8 @@ function calculateWinningRequirements(
       isFaceCard(tc.card)
     ).length
 
-    if (winner === napoleon?.id || (adjutant && winner === adjutant.id)) {
+    // 未公開の副官は閲覧者視点の推定で振り分ける（不明は従来どおり連合軍側）
+    if (isPresumedNapoleonTeam(gameState, viewerId, winner)) {
       napoleonTeamFaceCards += faceCardsInTrick
     } else {
       allianceTeamFaceCards += faceCardsInTrick

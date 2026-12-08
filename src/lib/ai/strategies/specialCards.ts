@@ -9,6 +9,7 @@ import {
   isTrumpJack as checkIsTrumpJack,
 } from '@/lib/napoleonCardRules'
 import type { Card, GameState, Player, Suit, Trick } from '@/types/game'
+import { isPresumedNapoleonTeam } from './adjutantInference'
 import { calculateGameProgress, isFaceCard } from './helpers'
 import { isNapoleonWinning } from './trumps'
 import type { SpecialCardStrategy } from './types'
@@ -418,10 +419,10 @@ export function evaluateSpecialCardStrategy(
       }
       // 連合軍でナポレオンをブロックする必要がある場合
       if (!player.isNapoleon && !player.isAdjutant) {
-        const napoleonWinning = currentTrick.cards.some((tc) => {
-          const p = gameState.players.find((pl) => pl.id === tc.playerId)
-          return p && (p.isNapoleon || p.isAdjutant)
-        })
+        // 未公開の副官はフラグが false で届くため、推定（確定 or 推定副官）で判定する
+        const napoleonWinning = currentTrick.cards.some((tc) =>
+          isPresumedNapoleonTeam(gameState, player.id, tc.playerId)
+        )
         if (napoleonWinning && faceCardsInTrick >= 1) {
           shouldUseCounterJack = true
         }

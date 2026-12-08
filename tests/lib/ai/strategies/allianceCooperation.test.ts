@@ -358,11 +358,13 @@ describe('shouldLetPartnerWin', () => {
   let napoleon: Player
   let player1: Player
   let player2: Player
+  let revealedAdjutant: Player
 
   beforeEach(() => {
     napoleon = createMockPlayer('nap', 'Napoleon', true)
     player1 = createMockPlayer('p1', 'Alliance Player 1')
     player2 = createMockPlayer('p2', 'Alliance Player 2')
+    revealedAdjutant = createMockPlayer('adj', 'Adjutant', false, true)
 
     currentTrick = createMockTrick('hearts')
     gameState = createMockGameState(
@@ -391,8 +393,10 @@ describe('shouldLetPartnerWin', () => {
       { playerId: player1.id, card: createMockCard('p1a', 'hearts', 'Q', 12) },
     ])
 
+    // p2 が連合軍であることを閲覧者が知っている前提にする（副官は公開済みで別人）。
+    // isAdjutant=false だけでは未公開の副官と区別できないため（adjutantInference）
     gameState = createMockGameState(
-      [player1, napoleon, player2],
+      [player1, napoleon, player2, revealedAdjutant],
       [],
       currentTrick
     )
@@ -408,8 +412,9 @@ describe('shouldLetPartnerWin', () => {
       { playerId: player2.id, card: partnerCard },
     ])
 
+    // p2 が連合軍であることを閲覧者が知っている前提にする（上のテストと同じ理由）
     gameState = createMockGameState(
-      [player1, napoleon, player2],
+      [player1, napoleon, player2, revealedAdjutant],
       [],
       currentTrick
     )

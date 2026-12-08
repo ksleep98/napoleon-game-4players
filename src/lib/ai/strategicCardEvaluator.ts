@@ -10,6 +10,10 @@ import {
 } from '@/lib/napoleonCardRules'
 import type { Card, GameState, Player, Suit, Trick } from '@/types/game'
 import {
+  isPresumedAlly,
+  isPresumedNapoleonTeam,
+} from './strategies/adjutantInference'
+import {
   evaluateAdjutantStrategy,
   evaluateAdjutantTactics,
 } from './strategies/adjutantTactics'
@@ -206,7 +210,7 @@ function selectLeadingCard(
   player: Player
 ): Card {
   // 🔧 改善: 目標達成状況を計算
-  const requirements = calculateWinningRequirements(gameState)
+  const requirements = calculateWinningRequirements(gameState, player.id)
   const playConservatively = shouldPlayConservatively(player, requirements)
   const playAggressively = shouldPlayAggressively(player, requirements)
 
@@ -502,7 +506,7 @@ function selectFollowingCard(
   currentTrick: Trick
 ): Card {
   // 🔧 改善: 目標達成状況を計算
-  const requirements = calculateWinningRequirements(gameState)
+  const requirements = calculateWinningRequirements(gameState, player.id)
   const playConservatively = shouldPlayConservatively(player, requirements)
   const playAggressively = shouldPlayAggressively(player, requirements)
 
@@ -518,7 +522,7 @@ function selectFollowingCard(
     playableCards,
     currentTrick,
     gameState,
-    calculateWinningRequirements
+    (state) => calculateWinningRequirements(state, player.id)
   )
 
   // 🆕 確率的評価: 各カードの勝率と期待値を事前計算
@@ -700,7 +704,7 @@ function selectFollowingCard(
       // 連合軍: 残り全絵札を阻止する必要がある場合、確実にブロック
       if (endgameInfo.allianceNeedsAllRemaining && canWinTrick) {
         // ナポレオンチームが勝っている場合、確実にブロック
-        if (isNapoleonWinning(currentTrick, gameState)) {
+        if (isNapoleonWinning(currentTrick, gameState, player.id)) {
           return getLowestWinningCard(playableCards, currentTrick, gameState)
         }
       }
@@ -837,7 +841,7 @@ function selectFollowingCard(
     // 🔧 改善: 連合軍の協調戦略 + 目標達成状況考慮
 
     // 1. ナポレオンチームが現在勝っている場合
-    if (isNapoleonWinning(currentTrick, gameState)) {
+    if (isNapoleonWinning(currentTrick, gameState, player.id)) {
       if (playAggressively) {
         // 攻撃的ブロック: ナポレオンが優勢で阻止が危うい場合
         // → 確実にブロック、強いカードを惜しまず使う
@@ -849,7 +853,7 @@ function selectFollowingCard(
     }
 
     // 2. 連合軍の味方が勝っている場合：絵札を渡す戦略
-    if (isAllianceWinning(currentTrick, gameState)) {
+    if (isAllianceWinning(currentTrick, gameState, player.id)) {
       // 絵札を渡してよいのは、その絵札を出してもトリックが味方のものとして
       // 確定する場合だけ。副官側と同じ穴で、「今は味方が勝っている」だけを
       // 見て 2 番手・3 番手から絵札を捨てると、後続のナポレオンチームに
@@ -866,10 +870,8 @@ function selectFollowingCard(
           currentTrick,
           gameState,
           player.hand,
-          (playerId) => {
-            const owner = gameState.players.find((p) => p.id === playerId)
-            return owner ? !owner.isNapoleon && !owner.isAdjutant : false
-          }
+          // 正体不明のプレイヤーは味方に数えない（未公開の副官かもしれない）
+          (playerId) => isPresumedAlly(gameState, player.id, playerId)
         )
       ) {
         return faceCardToPass
@@ -1074,7 +1076,8 @@ interface WinningRequirements {
 }
 
 function calculateWinningRequirements(
-  gameState: GameState
+  gameState: GameState,
+  viewerId: string
 ): WinningRequirements {
   const totalFaceCards = 13 // ナポレオンゲームの絵札総数（10, J, Q, K, A各スート + Jokerなし）
   const napoleonTarget = gameState.napoleonDeclaration?.targetTricks || 8 // デフォルト8枚目標
@@ -1082,9 +1085,6 @@ function calculateWinningRequirements(
   // 各チームが獲得した絵札をカウント
   let napoleonTeamFaceCards = 0
   let allianceTeamFaceCards = 0
-
-  const napoleon = gameState.players.find((p) => p.isNapoleon)
-  const adjutant = gameState.players.find((p) => p.isAdjutant)
 
   // 完了したトリックから絵札をカウント
   for (const trick of gameState.tricks) {
@@ -1095,7 +1095,8 @@ function calculateWinningRequirements(
       isFaceCard(tc.card)
     ).length
 
-    if (winner === napoleon?.id || (adjutant && winner === adjutant.id)) {
+    // 未公開の副官は閲覧者視点の推定で振り分ける（不明は従来どおり連合軍側）
+    if (isPresumedNapoleonTeam(gameState, viewerId, winner)) {
       napoleonTeamFaceCards += faceCardsInTrick
     } else {
       allianceTeamFaceCards += faceCardsInTrick
@@ -1544,7 +1545,7 @@ function evaluateCooperativeStrategy(
   const signalHistory = buildSignalHistory(player, gameState, cardCounting)
 
   // 目標達成状況を計算
-  const requirements = calculateWinningRequirements(gameState)
+  const requirements = calculateWinningRequirements(gameState, player.id)
 
   // 役割に応じて協力戦略を評価
   if (player.isNapoleon || player.isAdjutant) {

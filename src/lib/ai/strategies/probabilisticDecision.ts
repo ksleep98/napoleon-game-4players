@@ -7,6 +7,7 @@
  */
 
 import type { Card, GameState, Player, Trick } from '@/types/game'
+import { isPresumedNapoleonTeam } from './adjutantInference'
 import { isFaceCard } from './helpers'
 import type { CardCountingInfo, WinningRequirements } from './types'
 
@@ -60,7 +61,7 @@ export function evaluateCardProbability(
   const isNapoleonTeam = player.isNapoleon || player.isAdjutant
 
   // 現在の状況を取得
-  const currentFaceCards = getCurrentFaceCards(gameState)
+  const currentFaceCards = getCurrentFaceCards(gameState, player.id)
   const remainingTricks = getRemainingTricks(gameState)
 
   // このカードをプレイした場合の期待値を計算
@@ -75,6 +76,7 @@ export function evaluateCardProbability(
   // 残りトリックでの期待獲得数を推定
   const expectedTrickResult = estimateRemainingTricks(
     gameState,
+    player.id,
     cardCounting,
     requirements,
     trickWinProbability,
@@ -163,15 +165,15 @@ export function evaluateAllCardsProbability(
 /**
  * 現在の絵札獲得数を取得
  */
-function getCurrentFaceCards(gameState: GameState): {
+function getCurrentFaceCards(
+  gameState: GameState,
+  viewerId: string
+): {
   napoleon: number
   alliance: number
 } {
   let napoleonFaceCards = 0
   let allianceFaceCards = 0
-
-  const napoleon = gameState.players.find((p) => p.isNapoleon)
-  const adjutant = gameState.players.find((p) => p.isAdjutant)
 
   for (const trick of gameState.tricks) {
     if (!trick.winnerPlayerId) continue
@@ -180,10 +182,8 @@ function getCurrentFaceCards(gameState: GameState): {
       isFaceCard(tc.card)
     ).length
 
-    if (
-      trick.winnerPlayerId === napoleon?.id ||
-      (adjutant && trick.winnerPlayerId === adjutant.id)
-    ) {
+    // 未公開の副官は閲覧者視点の推定で振り分ける（不明は従来どおり連合軍側）
+    if (isPresumedNapoleonTeam(gameState, viewerId, trick.winnerPlayerId)) {
       napoleonFaceCards += faceCardsInTrick
     } else {
       allianceFaceCards += faceCardsInTrick
@@ -358,6 +358,7 @@ function estimateRemainingStrongCards(
  */
 function estimateRemainingTricks(
   gameState: GameState,
+  viewerId: string,
   cardCounting: CardCountingInfo,
   _requirements: WinningRequirements,
   currentTrickWinProb: number,
@@ -372,6 +373,7 @@ function estimateRemainingTricks(
   // 各チームのトリック獲得力を推定
   const napoleonWinRate = estimateTeamWinRate(
     gameState,
+    viewerId,
     cardCounting,
     true // Napoleon team
   )
@@ -430,6 +432,7 @@ function countFaceCardsInTrick(
  */
 function estimateTeamWinRate(
   gameState: GameState,
+  viewerId: string,
   cardCounting: CardCountingInfo,
   isNapoleonTeam: boolean
 ): number {
@@ -437,14 +440,12 @@ function estimateTeamWinRate(
   const completedTricks = gameState.tricks.filter((t) => t.winnerPlayerId)
   if (completedTricks.length === 0) return 0.5 // デフォルト
 
-  const napoleon = gameState.players.find((p) => p.isNapoleon)
-  const adjutant = gameState.players.find((p) => p.isAdjutant)
-
   let napoleonWins = 0
   for (const trick of completedTricks) {
+    // 未公開の副官は閲覧者視点の推定で振り分ける（不明は従来どおり連合軍側）
     if (
-      trick.winnerPlayerId === napoleon?.id ||
-      (adjutant && trick.winnerPlayerId === adjutant.id)
+      trick.winnerPlayerId &&
+      isPresumedNapoleonTeam(gameState, viewerId, trick.winnerPlayerId)
     ) {
       napoleonWins++
     }

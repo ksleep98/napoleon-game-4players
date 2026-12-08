@@ -1,4 +1,5 @@
 import type { GameState } from '@/types/game'
+import { isPresumedAlly } from './strategies/adjutantInference'
 
 // 連合軍 AI の戦略的判断
 export function allianceAIStrategy(
@@ -16,9 +17,8 @@ export function allianceAIStrategy(
     }
   }
 
-  // ナポレオンチーム（ナポレオン + 副官）を特定
+  // ナポレオンを特定（副官の正体は未公開の場合があるのでここでは使わない）
   const napoleonPlayer = gameState.players.find((p) => p.isNapoleon)
-  const _adjutantPlayer = gameState.players.find((p) => p.isAdjutant)
 
   if (!napoleonPlayer) {
     return {
@@ -58,14 +58,13 @@ export function identifyAlliancePartners(
   gameState: GameState,
   playerId: string
 ): string[] {
-  const allPlayers = gameState.players
-  const _napoleonPlayer = allPlayers.find((p) => p.isNapoleon)
-  const _adjutantPlayer = allPlayers.find((p) => p.isAdjutant)
-
-  // ナポレオンチーム以外のプレイヤーが連合軍のパートナー
-  const partners = allPlayers
+  // ナポレオンチーム以外のプレイヤーが連合軍のパートナー。
+  // 未公開の副官は isAdjutant=false で届くため、フラグではなく閲覧者視点の
+  // 推定で判定し、正体不明のプレイヤーはパートナーに含めない。
+  const partners = gameState.players
     .filter((p) => p.id !== playerId) // 自分以外
-    .filter((p) => !p.isNapoleon && !p.isAdjutant) // ナポレオンチーム以外
+    .filter((p) => !p.isNapoleon) // ナポレオン本人は除外
+    .filter((p) => isPresumedAlly(gameState, playerId, p.id))
     .map((p) => p.id)
 
   return partners

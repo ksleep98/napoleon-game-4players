@@ -229,6 +229,14 @@ export const WINNER_TEAMS = {
   CITIZEN: 'citizen',
 } as const
 
+// AI が閲覧者視点で推定した各プレイヤーの陣営（src/lib/ai/strategies/adjutantInference.ts）。
+// 副官の正体は公開まで秘匿されるため、「確定」と「推定」と「不明」を区別する。
+export const TEAM_STANCES = {
+  NAPOLEON_TEAM: 'napoleon_team', // ナポレオン本人・副官（確定または推定）
+  ALLIANCE: 'alliance', // 連合軍（確定、または副官である可能性が十分低い）
+  UNKNOWN: 'unknown', // どちらとも言えない
+} as const
+
 // Game room status constants
 export const GAME_ROOM_STATUS = {
   WAITING: 'waiting',
