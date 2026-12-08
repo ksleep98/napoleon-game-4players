@@ -5,6 +5,7 @@
  */
 
 import type { Card, GameState, Player, Trick } from '@/types/game'
+import { isPresumedNapoleonTeam } from './adjutantInference'
 import { getCardStrengthSafe, isFaceCard } from './helpers'
 import type { CardCountingInfo } from './types'
 
@@ -27,6 +28,9 @@ interface SimulatedState {
   completedTricks: Trick[]
   napoleonFaceCards: number
   allianceFaceCards: number
+  // 探索の起点プレイヤー（閲覧者）視点でナポレオン側とみなすプレイヤー。
+  // 未公開の副官は isAdjutant=false で届くため、探索開始時に推定で一度だけ決める。
+  napoleonTeamIds: ReadonlySet<string>
 }
 
 /**
@@ -71,7 +75,7 @@ export function solveEndgame(
   }
 
   // 初期状態を構築
-  const initialState = buildInitialState(gameState, cardCounting)
+  const initialState = buildInitialState(gameState, player.id, cardCounting)
 
   // 各プレイ可能カードを評価
   let bestCard = playableCards[0]
@@ -134,11 +138,8 @@ function minimax(
     const winner = determineTrickWinner(newState.currentTrick, gameState)
     const faceCardsInTrick = countFaceCardsInTrick(newState.currentTrick)
 
-    // 勝者に絵札を加算
-    const napoleon = gameState.players.find((p) => p.isNapoleon)
-    const adjutant = gameState.players.find((p) => p.isAdjutant)
-
-    if (winner === napoleon?.id || (adjutant && winner === adjutant.id)) {
+    // 勝者に絵札を加算（チームの振り分けは探索開始時の推定に従う）
+    if (newState.napoleonTeamIds.has(winner)) {
       newState.napoleonFaceCards += faceCardsInTrick
     } else {
       newState.allianceFaceCards += faceCardsInTrick
@@ -227,6 +228,7 @@ function minimax(
  */
 function buildInitialState(
   gameState: GameState,
+  viewerId: string,
   _cardCounting: CardCountingInfo
 ): SimulatedState {
   // 各プレイヤーの残りカードを推定
@@ -242,8 +244,12 @@ function buildInitialState(
   let napoleonFaceCards = 0
   let allianceFaceCards = 0
 
-  const napoleon = gameState.players.find((p) => p.isNapoleon)
-  const adjutant = gameState.players.find((p) => p.isAdjutant)
+  // 未公開の副官は閲覧者視点の推定で振り分ける（不明は従来どおり連合軍側）
+  const napoleonTeamIds = new Set(
+    gameState.players
+      .filter((p) => isPresumedNapoleonTeam(gameState, viewerId, p.id))
+      .map((p) => p.id)
+  )
 
   for (const trick of gameState.tricks) {
     if (!trick.winnerPlayerId) continue
@@ -252,10 +258,7 @@ function buildInitialState(
       isFaceCard(tc.card)
     ).length
 
-    if (
-      trick.winnerPlayerId === napoleon?.id ||
-      (adjutant && trick.winnerPlayerId === adjutant.id)
-    ) {
+    if (napoleonTeamIds.has(trick.winnerPlayerId)) {
       napoleonFaceCards += faceCardsInTrick
     } else {
       allianceFaceCards += faceCardsInTrick
@@ -268,6 +271,7 @@ function buildInitialState(
     completedTricks: [...gameState.tricks],
     napoleonFaceCards,
     allianceFaceCards,
+    napoleonTeamIds,
   }
 }
 
@@ -292,6 +296,7 @@ function simulateCardPlay(
     completedTricks: [...state.completedTricks],
     napoleonFaceCards: state.napoleonFaceCards,
     allianceFaceCards: state.allianceFaceCards,
+    napoleonTeamIds: state.napoleonTeamIds,
   }
 
   // カードをトリックに追加

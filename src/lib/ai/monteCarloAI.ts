@@ -3,8 +3,11 @@
  * Monte Carlo Tree Search for Napoleon Game AI
  */
 
+import { random } from '@/lib/utils/rng'
 import type { Card, GameState, Player } from '@/types/game'
+import { isAdjutantIdentityPublic } from '@/utils/gameUtils'
 import {
+  assignAdjutantByCardHolder,
   cloneGameState,
   getGameResult,
   getPlayableCards,
@@ -13,6 +16,7 @@ import {
   simulateCardPlay,
 } from './gameSimulator'
 import { selectBestStrategicCard } from './strategicCardEvaluator'
+import { inferAdjutant } from './strategies/adjutantInference'
 
 /**
  * MCTSノード構造
@@ -147,13 +151,17 @@ export function buildSearchTree(
  * @param player プレイヤー
  * @param playableCards プレイ可能なカード
  * @param config MCTS設定
+ * @param evaluationState 候補を戦略評価で選び直すときに使う状態。
+ *   決定論化した状態を探索に渡す場合は、決定論化前のビューを渡すこと
+ *   （決定論化した状態の副官フラグは抽選結果であり、確定情報ではないため）
  * @returns 選択されたカード
  */
 export function monteCarloTreeSearch(
   gameState: GameState,
   player: Player,
   playableCards: Card[],
-  config: MCTSConfig
+  config: MCTSConfig,
+  evaluationState: GameState = gameState
 ): Card {
   if (playableCards.length === 0) {
     throw new Error('No playable cards available')
@@ -167,7 +175,7 @@ export function monteCarloTreeSearch(
   // 最も訪問回数が多い子ノードのアクションを選択
   if (rootNode.children.length === 0) {
     return (
-      selectBestStrategicCard(playableCards, gameState, player) ||
+      selectBestStrategicCard(playableCards, evaluationState, player) ||
       playableCards[0]
     )
   }
@@ -184,9 +192,12 @@ export function monteCarloTreeSearch(
 
   // 戦略的評価でMCTS候補から最適なカードを選択
   // これにより、副官の弱い絵札ロジックなどが適用される
+  // ⚠️ 決定論化した状態ではなく evaluationState で評価する。決定論化した状態の
+  // 副官フラグをそのまま渡すと、推定モジュール（adjutantInference）が抽選結果を
+  // 「確定副官」と読み、「不明」扱いが迂回される
   const selectedCard = selectBestStrategicCard(
     candidateCards,
-    gameState,
+    evaluationState,
     player
   )
 
@@ -439,7 +450,8 @@ export function selectCardWithDeterminization(
       {
         ...config,
         determinizationCount: 1, // 再帰的なDeterminizationを防ぐ
-      }
+      },
+      gameState
     )
 
     // 投票
@@ -463,34 +475,218 @@ export function selectCardWithDeterminization(
 
 /**
  * ゲーム状態を決定論化（他プレイヤーの手札をランダム配置）
+ *
+ * 未知のカードの山 = 他プレイヤーの手札 + （閲覧者がナポレオン以外なら）ナポレオンの捨て札。
+ * 捨て札を山に入れないと、一人ナポレオンで指定カードを捨てた局では指定カードが山に
+ * 存在せず、決定論化が毎回「副官なし」になって真の状態が漏れる。
+ * AI は捨て札の中身を見ていない前提なので、山に混ぜてシャッフルするだけにする。
+ *
+ * 副官未公開で閲覧者が副官でもナポレオンでもない（ナポレオンも公開まで副官を知らない）
+ * 場合、指定カードの持ち主は一様に配らず、inferAdjutant の確率で先に抽選して置く
+ * （ソロ世界はナポレオンの手札か捨て札）。一様配布だとソロ世界が約 33% 引かれ、
+ * 推定モジュールの約 18% と食い違うため。
+ *
+ * 配り直した後、副官の正体も配り直した手札に合わせて推定配置する
+ * （inferAdjutantForDeterminization）。テストから不変条件を検証するため export。
  */
-function determinizeGameState(
+export function determinizeGameState(
   gameState: GameState,
   observingPlayer: Player
 ): GameState {
   const newState = cloneGameState(gameState)
 
-  // 未知のカードを取得（他プレイヤーの手札）
+  const observerIsNapoleon =
+    newState.players.find((p) => p.id === observingPlayer.id)?.isNapoleon ===
+    true
+
+  // 閲覧者がナポレオン以外なら、捨て札は未知のカード（山に混ぜる）
+  const discardCount = observerIsNapoleon
+    ? 0
+    : (newState.exchangedCards?.length ?? 0)
+
+  // 未知のカードを取得（他プレイヤーの手札 + 捨て札）
   const unknownCards = getAllUnknownCards(newState, observingPlayer)
 
-  // シャッフル
-  const shuffled = shuffleArray(unknownCards)
+  // 指定カードの持ち主を先に抽選し、山から取り除いて持ち主の枠へ先置きする
+  const reservation = reserveAdjutantCard(
+    gameState,
+    newState,
+    observingPlayer,
+    unknownCards,
+    discardCount
+  )
+  const pool = reservation
+    ? unknownCards.filter((c) => c.id !== reservation.card.id)
+    : unknownCards
 
-  // 他プレイヤーにランダムに配布
+  // シャッフル
+  const shuffled = shuffleArray(pool)
+
+  // 他プレイヤーにランダムに配布（手札枚数は決定論化前後で不変）
   let cardIndex = 0
   for (const player of newState.players) {
     if (player.id === observingPlayer.id) continue
 
-    const handSize = player.hand.length
-    player.hand = shuffled.slice(cardIndex, cardIndex + handSize)
+    const reserved = reservation?.slot === player.id
+    const handSize = player.hand.length - (reserved ? 1 : 0)
+    const dealt = shuffled.slice(cardIndex, cardIndex + handSize)
     cardIndex += handSize
+    if (reserved && reservation) {
+      dealt.splice(
+        Math.floor(random() * (dealt.length + 1)),
+        0,
+        reservation.card
+      )
+    }
+    player.hand = dealt
   }
+
+  // 残りは捨て札（枚数は元の exchangedCards と同じ）
+  if (discardCount > 0) {
+    const reservedInDiscard = reservation?.slot === DISCARD_SLOT
+    const dealt = shuffled.slice(
+      cardIndex,
+      cardIndex + discardCount - (reservedInDiscard ? 1 : 0)
+    )
+    if (reservedInDiscard && reservation) dealt.push(reservation.card)
+    newState.exchangedCards = dealt
+  }
+
+  inferAdjutantForDeterminization(newState, observingPlayer)
 
   return newState
 }
 
+/** 指定カードの置き場所が捨て札であることを示す内部キー（プレイヤー ID とは衝突しない） */
+const DISCARD_SLOT = '__discard__'
+
+interface AdjutantCardReservation {
+  card: Card
+  /** 置き先: プレイヤー ID または DISCARD_SLOT */
+  slot: string
+}
+
 /**
- * 未知のカード（他プレイヤーの手札）を取得
+ * 指定カードの持ち主を inferAdjutant の確率で抽選する
+ *
+ * 抽選しない場合（null）: 副官が公開済み / 閲覧者が副官 / 指定カードが不明 /
+ * 指定カードが山に無い（場に出た・閲覧者の手札・閲覧者ナポレオンの捨て札など確定済み）。
+ * 候補は「手札が 1 枚以上ある他プレイヤー」と「ソロ（ナポレオンの手札か捨て札、枚数比）」。
+ * 閲覧者視点のビュー（view）だけから推定するので、他人の手札は読まない。
+ */
+function reserveAdjutantCard(
+  view: GameState,
+  newState: GameState,
+  observingPlayer: Player,
+  unknownCards: Card[],
+  discardCount: number
+): AdjutantCardReservation | null {
+  if (isAdjutantIdentityPublic(newState)) return null
+
+  const observer = newState.players.find((p) => p.id === observingPlayer.id)
+  if (!observer || observer.isAdjutant) return null
+
+  const card =
+    newState.napoleonDeclaration?.adjutantCard ?? newState.napoleonCard
+  if (!card) return null
+  const target = unknownCards.find((c) => c.id === card.id)
+  if (!target) return null
+
+  const inference = inferAdjutant(view, observingPlayer.id)
+  const handSizes = new Map(newState.players.map((p) => [p.id, p.hand.length]))
+
+  const options: { slot: string; weight: number }[] = []
+  for (const player of newState.players) {
+    if (player.id === observer.id || player.isNapoleon) continue
+    if ((handSizes.get(player.id) ?? 0) <= 0) continue
+    const weight = inference.probabilities[player.id] ?? 0
+    if (weight > 0) options.push({ slot: player.id, weight })
+  }
+
+  // ソロ: ナポレオンの手札 or 捨て札（枚数比）。閲覧者ナポレオンのときは山に指定カードが
+  // 無い（自分の手札/捨て札で確定）のでここには来ない
+  const napoleon = newState.players.find((p) => p.isNapoleon)
+  if (
+    napoleon &&
+    napoleon.id !== observer.id &&
+    inference.soloProbability > 0
+  ) {
+    const napoleonHand = handSizes.get(napoleon.id) ?? 0
+    const slotTotal = napoleonHand + discardCount
+    if (slotTotal > 0) {
+      if (napoleonHand > 0) {
+        options.push({
+          slot: napoleon.id,
+          weight: (inference.soloProbability * napoleonHand) / slotTotal,
+        })
+      }
+      if (discardCount > 0) {
+        options.push({
+          slot: DISCARD_SLOT,
+          weight: (inference.soloProbability * discardCount) / slotTotal,
+        })
+      }
+    }
+  }
+
+  const total = options.reduce((sum, o) => sum + o.weight, 0)
+  if (total <= 0) return null
+
+  let roll = random() * total
+  for (const option of options) {
+    roll -= option.weight
+    if (roll < 0) return { card: target, slot: option.slot }
+  }
+  return { card: target, slot: options[options.length - 1].slot }
+}
+
+/**
+ * 決定論化後の状態で副官（isAdjutant）を配り直した手札と整合させる
+ *
+ * なぜ必要か:
+ *   本番の AI はマスク済みビュー（maskAdjutantIdentityForPlayer）で思考する。
+ *   副官指定カードが場に出るまでは閲覧者本人以外の isAdjutant が false なので、
+ *   そのままシミュレーションすると誰も副官にならず、得点計算
+ *   （gameSimulator.getNapoleonFaceCardsWon）も報酬（rewardForPlayer）も
+ *   「ナポレオン 1 人 vs 3 人」として評価されてしまう。
+ *   決定論化では手札を仮定しているので、副官も「その仮定の世界で指定カードを
+ *   持つ人」として置き直すのが整合的。
+ *
+ * 場合分け:
+ *   - 副官が公開済み → 何もしない（ビューに真の値が入っている）
+ *   - 閲覧者自身が副官 → 何もしない（本人は自分が副官だと知っている。
+ *     指定カードは閲覧者の手札にあり、他プレイヤーに副官はいない）
+ *   - それ以外（閲覧者がナポレオンの場合を含む。ナポレオンも公開まで副官を知らない）
+ *     → 配り直した手札（または未完了トリック）で指定カードを持つ
+ *       ナポレオン以外のプレイヤーを副官にし、他は false にする。
+ *
+ * 指定カードが誰の手札にもない場合（ナポレオンの手札に配られた・閲覧者ナポレオンが
+ * 自分で持っている・ナポレオンの捨て札にある等）は「副官なし（一人ナポレオン）」
+ * として扱い、誰にも isAdjutant を立てない。ナポレオン本人には立てない
+ * （gameLogic.setAdjutant の注意書き参照）。soloNapoleon はシミュレーション内で
+ * 参照されないため変更しない。
+ */
+function inferAdjutantForDeterminization(
+  state: GameState,
+  observingPlayer: Player
+): void {
+  if (isAdjutantIdentityPublic(state)) return
+
+  const observer = state.players.find((p) => p.id === observingPlayer.id)
+  if (observer?.isAdjutant) return
+
+  // 宣言側の記録を優先し、無ければ互換用の napoleonCard を使う（setAdjutant は両方に書く）
+  const adjutantCardId =
+    state.napoleonDeclaration?.adjutantCard?.id ?? state.napoleonCard?.id
+
+  // 指定カードが不明なら推定のしようがないので、ビューの値をそのまま使う
+  if (adjutantCardId === undefined) return
+
+  assignAdjutantByCardHolder(state, adjutantCardId, observingPlayer.id)
+}
+
+/**
+ * 未知のカード（他プレイヤーの手札 + 閲覧者がナポレオン以外なら捨て札）を取得
  */
 function getAllUnknownCards(state: GameState, observingPlayer: Player): Card[] {
   const unknownCards: Card[] = []
@@ -498,6 +694,12 @@ function getAllUnknownCards(state: GameState, observingPlayer: Player): Card[] {
   for (const player of state.players) {
     if (player.id === observingPlayer.id) continue
     unknownCards.push(...player.hand)
+  }
+
+  // ナポレオンの捨て札は、閲覧者がナポレオン本人でなければ未知
+  const observer = state.players.find((p) => p.id === observingPlayer.id)
+  if (!observer?.isNapoleon) {
+    unknownCards.push(...(state.exchangedCards ?? []))
   }
 
   return unknownCards

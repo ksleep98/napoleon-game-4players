@@ -36,6 +36,58 @@ export function cloneCard(card: Card): Card {
 }
 
 /**
+ * 副官指定カードの所在から「副官になるプレイヤー」の ID を返す
+ *
+ * 探すのは手札と、まだ完了していない現在のトリック（場に出ているが
+ * checkAdjutantRevealed は完了トリックしか見ないため、副官の正体はまだ
+ * 公開扱いにならない）。完了トリック・伏せ札・ナポレオンの捨て札にある場合や、
+ * 持ち主がナポレオン本人の場合（一人ナポレオン）は副官なしとして null を返す。
+ *
+ * ⚠️ ナポレオン本人を副官として返さない（gameLogic.setAdjutant の注意書きと同じ理由:
+ * AI 戦略には isNapoleon より先に isAdjutant を見る分岐があり、同一人物だと壊れる）。
+ */
+export function findAdjutantCardHolderId(
+  state: GameState,
+  adjutantCardId: string
+): string | null {
+  const holder =
+    state.players.find((p) => p.hand.some((c) => c.id === adjutantCardId)) ??
+    state.players.find((p) =>
+      state.currentTrick.cards.some(
+        (pc) => pc.playerId === p.id && pc.card.id === adjutantCardId
+      )
+    )
+
+  if (!holder || holder.isNapoleon) {
+    return null
+  }
+  return holder.id
+}
+
+/**
+ * 副官指定カードの所在に合わせて `isAdjutant` を付け直す（state を直接書き換える）
+ *
+ * determinization で手札を配り直した後に呼び、「副官＝指定カードを持つ人」という
+ * 本番の setAdjutant と同じ対応をシミュレーション内でも成立させる。
+ * `keepPlayerId` に指定したプレイヤーのフラグは変更しない（閲覧者本人用）。
+ */
+export function assignAdjutantByCardHolder(
+  state: GameState,
+  adjutantCardId: string | undefined,
+  keepPlayerId?: string
+): void {
+  const holderId =
+    adjutantCardId === undefined
+      ? null
+      : findAdjutantCardHolderId(state, adjutantCardId)
+
+  for (const player of state.players) {
+    if (player.id === keepPlayerId) continue
+    player.isAdjutant = player.id === holderId
+  }
+}
+
+/**
  * プレイ可能なカードを取得
  */
 export function getPlayableCards(state: GameState, playerId?: string): Card[] {

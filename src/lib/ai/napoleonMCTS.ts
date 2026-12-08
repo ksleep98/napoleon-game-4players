@@ -13,6 +13,7 @@ import type {
   Suit,
 } from '@/types/game'
 import {
+  assignAdjutantByCardHolder,
   cloneGameState,
   getGameResult,
   getPlayableCards,
@@ -191,13 +192,12 @@ function simulateDeclarationGame(
   }
   state.trumpSuit = trumpSuit
 
-  // ナポレオンと副官を設定
+  // ナポレオンを設定。副官は手札を配り直した後に決める
+  // （determinizeNapoleonGameState が配り直した手札で指定カードの持ち主を副官にする）
   state.players = state.players.map((p) => ({
     ...p,
     isNapoleon: p.id === napoleonPlayer.id,
-    // 副官は後で判明する（副官カードを持っているプレイヤー）
-    isAdjutant:
-      adjutantCard !== null && p.hand.some((c) => c.id === adjutantCard.id),
+    isAdjutant: false,
   }))
 
   // 他のプレイヤーの手札と隠しカードをランダム化（Determinization）
@@ -238,8 +238,16 @@ function simulateDeclarationGame(
 /**
  * ナポレオン宣言時のゲーム状態を決定論化
  * 他のプレイヤーの手札と隠しカードをランダム化
+ *
+ * 配り直した後に副官（isAdjutant）を「配り直した手札で副官指定カードを持つ人」に
+ * 付け直す。旧実装は配り直し前の（真の）手札で副官を決めていたため、
+ * シミュレーション上の副官が指定カードを持っておらず、しかも真の持ち主という
+ * 宣言者が知り得ない情報がチーム分けに漏れていた。
+ * 指定カードが伏せ札に配られた場合は副官なし（一人ナポレオン）として扱う
+ * （このシミュレーションは交換フェーズを省略するため、伏せ札はナポレオンの手札に入らない）。
+ * テストから不変条件を検証するため export。
  */
-function determinizeNapoleonGameState(
+export function determinizeNapoleonGameState(
   gameState: GameState,
   napoleonPlayer: Player
 ): GameState {
@@ -273,6 +281,11 @@ function determinizeNapoleonGameState(
   // 隠しカードを設定
   const hiddenCardCount = newState.hiddenCards.length
   newState.hiddenCards = shuffled.slice(cardIndex, cardIndex + hiddenCardCount)
+
+  assignAdjutantByCardHolder(
+    newState,
+    newState.napoleonDeclaration?.adjutantCard?.id
+  )
 
   return newState
 }

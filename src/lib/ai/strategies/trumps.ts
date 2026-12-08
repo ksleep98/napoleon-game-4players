@@ -9,6 +9,7 @@ import {
   isTrumpJack as checkIsTrumpJack,
 } from '@/lib/napoleonCardRules'
 import type { Card, GameState, Player, Suit, Trick } from '@/types/game'
+import { isPresumedAlliance, isPresumedNapoleonTeam } from './adjutantInference'
 import { calculateGameProgress, isFaceCard } from './helpers'
 import { getCurrentTrickWinner, wouldWinTrick } from './trickOutcome'
 import type { HandComposition, TrumpTracking } from './types'
@@ -22,19 +23,27 @@ import type { HandComposition, TrumpTracking } from './types'
  */
 export function isNapoleonWinning(
   currentTrick: Trick,
-  gameState: GameState
+  gameState: GameState,
+  viewerId?: string
 ): boolean {
   // リード局面（まだ 1 枚も出ていない）では誰も勝っていない。
   // ガードが無いと勝者判定が null を返し、以降の分岐が壊れる。
   if (currentTrick.cards.length === 0) return false
 
   const napoleon = gameState.players.find((p) => p.isNapoleon)
-  const adjutant = gameState.players.find((p) => p.isAdjutant)
   if (!napoleon) return false
 
   const winner = getCurrentTrickWinner(currentTrick, gameState)
   if (!winner) return false
 
+  // 閲覧者が分かる場合は、未公開の副官を「確定副官 or 推定副官」で判定する。
+  // マスク済みビューでは isAdjutant が false に落ちているため、フラグだけでは
+  // 「副官が勝っている」ことを見落とす。
+  if (viewerId !== undefined) {
+    return isPresumedNapoleonTeam(gameState, viewerId, winner.playerId)
+  }
+
+  const adjutant = gameState.players.find((p) => p.isAdjutant)
   return winner.playerId === napoleon.id || winner.playerId === adjutant?.id
 }
 
@@ -43,17 +52,25 @@ export function isNapoleonWinning(
  */
 export function isAllianceWinning(
   currentTrick: Trick,
-  gameState: GameState
+  gameState: GameState,
+  viewerId?: string
 ): boolean {
   // リード局面では誰も勝っていない（isNapoleonWinning と同じ理由）
   if (currentTrick.cards.length === 0) return false
 
   const napoleon = gameState.players.find((p) => p.isNapoleon)
-  const adjutant = gameState.players.find((p) => p.isAdjutant)
   if (!napoleon) return false
 
   const winner = getCurrentTrickWinner(currentTrick, gameState)
   if (!winner) return false
+
+  // 閲覧者が分かる場合は推定込みで判定する。連合軍の閲覧者にとって
+  // 正体不明のプレイヤーは「連合軍が勝っている」に数えない（絵札を流さない）。
+  if (viewerId !== undefined) {
+    return isPresumedAlliance(gameState, viewerId, winner.playerId)
+  }
+
+  const adjutant = gameState.players.find((p) => p.isAdjutant)
 
   // 勝者がナポレオンチーム以外のプレイヤーか確認
   return winner.playerId !== napoleon.id && winner.playerId !== adjutant?.id
@@ -115,12 +132,12 @@ export function shouldInterventWithTrump(
     }
 
     // 連合軍が勝っている場合、切り札でブロック
-    if (isAllianceWinning(currentTrick, gameState)) {
+    if (isAllianceWinning(currentTrick, gameState, player.id)) {
       return true
     }
   } else {
     // 連合軍: ナポレオンが勝っている場合、切り札でブロック
-    if (isNapoleonWinning(currentTrick, gameState)) {
+    if (isNapoleonWinning(currentTrick, gameState, player.id)) {
       return true
     }
 
