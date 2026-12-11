@@ -3,3 +3,6 @@
 # 形式: <脆弱性ID> <期限 YYYY-MM-DD> <理由>
 # 期限を過ぎた行は自動的に無視されなくなり、監査が再び失敗する。
 # 期限を延ばすときは理由を見直すこと。修正できたら行ごと削除する。
+PYSEC-2026-4403 2027-01-12 orjson: no fixed release yet (latest 3.13.0 affected), pulled in by gradio
+PYSEC-2026-4405 2027-01-12 orjson: no fixed release yet (latest 3.13.0 affected), pulled in by gradio
+PYSEC-2026-4406 2027-01-12 orjson: no fixed release yet (latest 3.13.0 affected), pulled in by gradio
