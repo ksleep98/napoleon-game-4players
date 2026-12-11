@@ -18,12 +18,76 @@ graph LR
     A[Feature PR] -->|Merge| B[develop branch]
     B -->|Vercel deploy| C[E2E Develop Tests]
     C -->|pass| D[main branch PR]
-    D -->|Manual merge| E[main branch]
+    D -->|24h soak + all checks green| E[main branch]
+    E -->|Vercel deploy| F[Production Smoke]
 ```
+
+### 1.5 リリース PR の自動マージ (release-auto-merge.yml)
+
+リリース PR は、条件を満たすと自動でマージされる。判定は
+`.github/scripts/release-auto-merge.sh`（GitHub を読むだけ）、マージ・コメントは workflow が行う。
+
+**マージの条件（すべて）:**
+
+- PR の head SHA のチェックがすべて green（CodeQL・Vercel 等を含む）。`Terraform Cloud/*` の
+  status だけは無視する（HCP Terraform を止めている間は赤・欠落になるため）
+- `e2e-develop` と `release / build-and-test` が、その SHA で成功している
+  （main..develop が python 関連のパスに触れるときは `python / lint + security` も）
+- develop の先頭コミットの committer date が 24 時間以上前（`SOAK_HOURS`）。
+  develop に新しいマージが入ると head が変わり、時計は自然にリセットされる。時間帯の制限は無い
+- `mergeable == MERGEABLE`。`mergeStateStatus` は見ない（無視した Terraform Cloud の status が
+  赤だと UNSTABLE になり、実際の問題と区別できないため）
+
+マージは `gh pr merge --merge --match-head-commit <判定した SHA>`（main の ruleset は
+通常のマージコミットのみ。squash 不可）。
+
+**手動マージのまま（自動では絶対にマージしない。PR に理由を 1 回だけコメント）:**
+
+- **draft の PR**: これが「止めておく」スイッチ（ラベルは Terraform 管理で、HCP Terraform を
+  止めている間は追加できないため使わない）。Ready for review に戻すと自動で再開する
+  （`pull_request: ready_for_review` で `kick` ジョブが判定ジョブを dispatch する）
+- `terraform/`・`supabase/`・`.github/workflows/`・`*.sql` に差分がある。DB の SQL は本番に手で
+  適用するため、スキーマを先に更新してからマージする。workflow の変更は、`GITHUB_TOKEN` が
+  workflow ファイルを含むマージを拒否する可能性（未検証）と、CI 自体の変更は人が見るべきという理由
+- 変更ファイルが 100 を超える
+- 必須チェックが、head コミットから 6 時間（`PENDING_TIMEOUT_HOURS`）経っても揃わない
+  （head ごとに 1 回コメント）
+
+**トリガーと再試行:** 実際に起動するのは次のもの。
+
+- `workflow_run`: **E2E Develop Tests** と **CodeQL** の完了。Release / Python は
+  `GITHUB_TOKEN` の dispatch で起動する run で `workflow_run` を起動しないため、対象にしていない
+- `retry-later`: soak 待ち・チェック待ち（必須チェック未到着を含む）のとき、待ってから
+  workflow を起動し直す（soak は残り時間、チェック待ちは 10 分。1 回の待機は最大 1 時間）。
+  E2E の完了直後は Release / Python がまだ走っているので、この再起動で判定が続く。
+  チェックの失敗・コンフリクト・手動マージの対象は再試行しない。判定スクリプト自体が失敗したときは
+  警告を出して 10 分後にやり直す
+- `pull_request: ready_for_review`: draft 解除用。判定は `pull_request` 起動の run の中では
+  しない（その run 自身が PR のチェックに載り、自分を待って詰まるため。スクリプトでも
+  `Release Auto Merge` のチェックは無視する）
+- `workflow_dispatch`: 手動実行。`schedule` は当てにしない
+
+**マージ後:** `gh pr merge` が失敗したら PR に 1 回コメントして再試行しない。成功したら、
+`GITHUB_TOKEN` のマージは push 起動の workflow を起動しないので、release.yml を
+`--ref main -f create_release=true -f expected_sha=<マージコミット>` で dispatch する
+（失敗したら `::error::` と PR コメントで、手動実行を促す）。
+
+**受け入れているリスク:** 本番反映に人の確認が入らなくなる。歯止めは、Dependabot の 7 日ルール、
+24 時間の soak、draft スイッチ、差分による手動化（workflow・terraform・SQL）。
+
+**マージ後の確認 (production-smoke.yml):** Vercel の Production デプロイ（`deployment_status`）の後、
+`https://napoleon-game.vercel.app/` が 200 を返すかリトライ付きで確認する。デプロイ失敗または 200 に
+ならないときは Issue（`Production smoke check failed`）を作る（同名の open な Issue があれば作らない）。
+Supabase は確認しない（トップページは使わない）。
 
 ### 2. main ブランチリリース (release.yml の create-release ジョブ)
 
-**トリガー**: mainブランチへのpush時（リリースPRマージ後）
+**トリガー**: mainブランチへのpush時（手動マージ）、または release-auto-merge.yml が自動マージ後に
+`workflow_dispatch`（`--ref main`、`create_release=true`、`expected_sha=<マージコミット>`）で起こしたとき
+（`GITHUB_TOKEN` のマージは push 起動の workflow を起動しないため）。`create_release` が false の
+dispatch（e2e-develop.yml が develop に対して起こすもの等）ではタグを作らない。
+タグ作成前に `release-guard` が、`expected_sha` と起動コミットの不一致（失敗）と、
+同じコミットに `v*` タグが既にある場合（スキップ。push と dispatch の二重実行防止）を判定する
 **機能**: 自動タグ作成・GitHubリリース・リリースノート生成
 
 ## 📋 機能詳細
@@ -73,7 +137,7 @@ graph LR
 
 #### 実行タイミング
 
-- mainブランチにコミットがpushされた時（通常はリリースPRのマージ後）、同じワークフローの `build-and-test` ジョブが成功した後
+- mainブランチにコミットがpushされた時（手動マージ）、または自動マージ後の dispatch（上記）で、同じワークフローの `build-and-test` ジョブが成功した後
 
 #### 実行内容
 
@@ -124,9 +188,9 @@ graph LR
 1. **開発者**: `feature/xxx` ブランチで機能開発
 2. **開発者**: `feature/xxx` → `develop` へPR作成・マージ
 3. **自動**: develop への push で リリースPR自動作成
-4. **リリース管理者**: リリースPR レビュー・承認
-5. **リリース管理者**: `develop` → `main` マージ実行
-6. **自動**: main への push でリリース・タグ作成
+4. **自動**: develop の先頭が 24 時間経ち、全チェックが通るとリリース PR を自動マージ（止めたいときは draft にする。terraform/・supabase/・*.sql を含む場合は手動マージ）
+5. **自動**: Vercel が本番をデプロイ → `production-smoke.yml` が 200 を確認
+6. **自動**: main への push でリリース・タグ作成（自動マージ後は、`GITHUB_TOKEN` のマージが push 起動の workflow を起動しないため、release-auto-merge.yml が release.yml を `--ref main` で dispatch する）
 
 ### ホットフィックス対応
 

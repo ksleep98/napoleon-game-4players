@@ -1,0 +1,204 @@
+name: Release Auto Merge
+
+# リリース PR（develop → main）を、全チェックが通り、develop の先頭が 24 時間経ってから
+# 自動でマージする。マージしてよいかは .github/scripts/release-auto-merge.sh が判定する。
+#
+# 止める方法: PR を draft にする（ラベルは Terraform 管理で、HCP Terraform を止めている間は
+# 追加できないため使わない）。Ready for review に戻すと自動で再開する。
+# 自動マージの対象外（手動でマージ）: terraform/・supabase/・.github/workflows/・*.sql に差分がある、
+# 変更ファイルが 100 を超える、必須チェックが head から 6 時間経っても揃わない。
+# DB の SQL は本番に手で適用するため、スキーマを先に更新する必要がある。
+#
+# マージは main の ruleset に合わせて通常のマージコミット（squash 不可）。判定したコミットに
+# --match-head-commit で固定して直接マージする（dependabot-auto-merge.yml と同じ方針）。
+# GITHUB_TOKEN によるマージは後続の push 起動 workflow を起動しない。本番デプロイは
+# Vercel の Git 連携が行い、デプロイ後の確認は production-smoke.yml が deployment_status で拾う。
+# release.yml（タグ・Release 作成）も main への push 起動なので、マージ後に
+# workflow_dispatch（--ref main、create_release=true、expected_sha=マージコミット）で起こす。
+#
+# 受け入れているリスク: 本番反映に人の確認が入らなくなる。歯止めは Dependabot の 7 日ルール
+# （dependabot-auto-merge.yml）・24 時間の soak・draft スイッチ・差分による手動化
+# （workflow・terraform・SQL）。
+#
+# トリガー（実際に起動するもの）:
+# - workflow_run: E2E Develop Tests（リリース PR の作成・更新まで含む）と CodeQL の完了。
+#   Release / Python は GITHUB_TOKEN の workflow_dispatch で起動する run で、workflow_run を
+#   起動しないため対象にしない。それらの完了待ちは retry-later の再起動（下記）で拾う
+# - retry-later ジョブ: soak 待ち・チェック待ちのとき、待ってからこの workflow を
+#   workflow_dispatch で起動し直す（GITHUB_TOKEN でも dispatch は起動する）。連鎖して判定が続く
+# - pull_request ready_for_review: draft の解除。kick ジョブが workflow_dispatch を起こすだけで、
+#   判定はしない。pull_request 起動の run は PR の statusCheckRollup に載るため、判定を
+#   その run の中でやると自分自身のチェックを待って詰まる（スクリプトでも自分は無視する）
+# - workflow_dispatch: 手動実行
+# schedule はこのリポジトリでは数時間遅れる・起動しないことがあるため使わない
+# （dependabot-auto-merge.yml を参照）。PR のコードは checkout も実行もしない
+# （スクリプトは develop のもの、PR は API でデータとして読むだけ）。
+
+on:
+  workflow_run:
+    workflows: ["E2E Develop Tests", "CodeQL"]
+    types: [completed]
+  pull_request:
+    types: [ready_for_review]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # draft 解除の合図を判定ジョブに渡すだけ。concurrency・待機は持たない
+  kick:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.head_ref == 'develop' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-slim
+    permissions:
+      actions: write
+    steps:
+      - name: Run the release auto-merge evaluation
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: gh workflow run release-auto-merge.yml --ref "$DEFAULT_BRANCH"
+
+  evaluate:
+    # PR 起因の workflow_run（feature PR・Dependabot PR の CodeQL 等）は対象外
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request')
+    runs-on: ubuntu-latest
+    # 待機ジョブ（retry-later）がこのグループを塞がないよう、ジョブ単位で直列化する
+    concurrency:
+      group: release-auto-merge
+      cancel-in-progress: false
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+    outputs:
+      retry_seconds: ${{ steps.decide.outputs.retry_seconds }}
+    steps:
+      - name: Checkout scripts
+        uses: actions/checkout@v7.0.1
+        with:
+          # どのトリガーでも develop のスクリプトを使う（PR 側のコードは取らない）
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Decide and merge the release PR
+        id: decide
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          SOAK_HOURS: "24"
+          PENDING_TIMEOUT_HOURS: "6"
+          ERROR_RETRY_SECONDS: "600"
+        run: |
+          # 理由ごとに 1 回だけコメントする（隠しマーカーで重複防止）
+          comment_once() {
+            local pr="$1" key="$2" msg="$3" marker exists
+            marker="<!-- release-auto-merge:${key} -->"
+            exists=$(gh pr view "$pr" --json comments \
+              --jq "[.comments[] | select(.body | contains(\"$marker\"))] | length")
+            if [ "$exists" = "0" ]; then
+              gh pr comment "$pr" --body "$(printf '%s\n%s\n' "$marker" "$msg")"
+            fi
+          }
+
+          # 作成者が github-actions で、同一リポジトリの PR だけを対象にする
+          pr=$(gh pr list --base main --head develop --author app/github-actions --state open \
+            --json number,isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository == false)] | .[0].number // empty')
+          if [ -z "$pr" ]; then
+            echo "No open release PR."
+            exit 0
+          fi
+
+          # 判定に失敗したら（API エラー等）、止めずに少し待ってやり直す
+          if ! result=$(.github/scripts/release-auto-merge.sh "$pr" | tail -n1) || [ -z "$result" ]; then
+            echo "::warning::#$pr: evaluation failed; retrying later."
+            echo "retry_seconds=${ERROR_RETRY_SECONDS}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "#$pr: $result"
+          read -r decision head_oid wait key detail <<<"$result"
+
+          case "$decision" in
+            MERGE)
+              # 判定したコミットから head が動いていたらマージしない
+              if ! merge_error=$(gh pr merge "$pr" --merge --match-head-commit "$head_oid" 2>&1); then
+                echo "::error::#$pr: merge failed: $merge_error"
+                # 再試行しない。head が動いたなら新しいコミットで再判定される
+                comment_once "$pr" "merge-failed-${head_oid:0:7}" \
+                  "自動マージに失敗しました（再試行しません）: $(printf '%s' "$merge_error" | tr '\r\n' '  ' | cut -c1-300)。手動でマージするか、原因を解消してください。"
+                exit 0
+              fi
+              echo "Merged #$pr at $head_oid"
+
+              # GITHUB_TOKEN によるマージは release.yml（main への push 起動。タグ・Release 作成）を
+              # 起動しないので、マージコミットを指定して main を ref に起こす
+              merge_sha=""
+              for _ in 1 2 3 4 5 6; do
+                merge_sha=$(gh pr view "$pr" --json mergeCommit --jq '.mergeCommit.oid // empty')
+                [ -n "$merge_sha" ] && break
+                sleep 5
+              done
+              if [ -n "$merge_sha" ] &&
+                gh workflow run release.yml --ref main -f create_release=true -f expected_sha="$merge_sha"; then
+                echo "Dispatched release.yml for $merge_sha"
+              else
+                echo "::error::#$pr: could not dispatch release.yml (merge commit: ${merge_sha:-unknown})."
+                comment_once "$pr" "release-dispatch-failed" \
+                  "マージ後の release.yml の起動に失敗しました。タグと GitHub Release が作られていません。Actions から release.yml を main で手動実行し、create_release を true にしてください。"
+              fi
+              ;;
+            SOAKING | PENDING)
+              echo "retry_seconds=$wait" >> "$GITHUB_OUTPUT"
+              ;;
+            MANUAL)
+              case "$key" in
+                draft)
+                  msg="このリリース PR は draft のため、自動マージを一時停止しています。Ready for review にすると自動で再開します。"
+                  ;;
+                pending-timeout-*)
+                  msg="必須チェックが揃わないまま待ち時間の上限を過ぎたため、自動マージの対象外にしました（${detail}）。チェックを確認してから手動でマージしてください。"
+                  ;;
+                *)
+                  msg="このリリース PR は自動マージの対象外です（${detail}）。内容を確認してから手動でマージしてください。"
+                  ;;
+              esac
+              comment_once "$pr" "manual:${key}" "$msg"
+              ;;
+            FAIL | SKIP)
+              # 再試行しない。develop に新しいコミットが入れば、新しい判定が走る
+              ;;
+            *)
+              echo "::warning::unexpected decision: $result"
+              ;;
+          esac
+
+  retry-later:
+    needs: evaluate
+    if: needs.evaluate.outputs.retry_seconds != ''
+    runs-on: ubuntu-latest
+    # 待機は常に最新の1つだけ（新しい判定が待機を要求したら古い待機は不要）
+    concurrency:
+      group: release-auto-merge-retry
+      cancel-in-progress: true
+    timeout-minutes: 75
+    permissions:
+      actions: write
+    steps:
+      - name: Wait, then run this workflow again
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RETRY_SECONDS: ${{ needs.evaluate.outputs.retry_seconds }}
+        run: |
+          sleep "$RETRY_SECONDS"
+          gh workflow run release-auto-merge.yml --ref "$DEFAULT_BRANCH"
