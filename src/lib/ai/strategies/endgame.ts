@@ -4,6 +4,7 @@
  */
 
 import type { GameState, Player } from '@/types/game'
+import { isPresumedNapoleonTeam } from './adjutantInference'
 import { isFaceCard } from './helpers'
 import type { EndgameInfo, WinningRequirements } from './types'
 
@@ -46,7 +47,8 @@ export function analyzeEndgameState(
       isFaceCard(tc.card)
     ).length
 
-    if (winnerPlayer.isNapoleon || winnerPlayer.isAdjutant) {
+    // 未公開の副官は閲覧者視点の推定で振り分ける（不明は従来どおり連合軍側）
+    if (isPresumedNapoleonTeam(gameState, player.id, winnerPlayer.id)) {
       napoleonTeamFaceCards += faceCardsInTrick
     } else {
       allianceTeamFaceCards += faceCardsInTrick

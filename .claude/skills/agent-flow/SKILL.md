@@ -39,6 +39,11 @@ description: 実装タスクを implementer エージェントに分割委譲し
 自分の会話コンテキストを引き継がせたい場合のみ `subagent_type: "fork"` を使う
 （自分が既に深く調査した課題を続行させるとき）。それ以外は `implementer`。
 
+`implementer` の既定モデルは Sonnet（`.claude/agents/implementer.md` の `model`）。
+委譲時点で設計が固まっておらず、実装側に判断を任せる課題（新しい推定・評価ロジックの
+設計、多数の呼び出し箇所ごとの判断など）だけ、`Agent` の `model: "opus"` で上書きする。
+reviewer / security-reviewer は親と同じモデル（Opus）のまま使う。
+
 各 implementer への指示に**必ず含めるもの**:
 
 - 診断済みの原因（file:line 付き）

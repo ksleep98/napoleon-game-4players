@@ -4,6 +4,7 @@
  */
 
 import type { Card, GameState, Player, Suit, Trick } from '@/types/game'
+import { findPresumedAdjutant } from './adjutantInference'
 import { evaluateAdjutantTactics } from './adjutantTactics'
 import {
   calculateGameProgress,
@@ -149,8 +150,10 @@ function extractNapoleonPartnerSignals(
   const signals: Signal[] = []
 
   if (player.isNapoleon) {
-    // ナポレオン: 副官からのシグナルを抽出
-    const adjutant = gameState.players.find((p) => p.isAdjutant)
+    // ナポレオン: 副官からのシグナルを抽出。
+    // ナポレオンにも副官の正体は公開まで伏せられているため、推定副官
+    // （確率が閾値以上）を相手にする。確定扱いはしない（シグナルを読むだけ）。
+    const adjutant = findPresumedAdjutant(gameState, player.id)
     if (adjutant) {
       const adjutantSignals = signalHistory.receivedSignals.filter(
         (s) => s.playerId === adjutant.id
@@ -314,7 +317,8 @@ function selectCoordinatedNapoleonCard(
 
   // ナポレオンの場合、副官からのシグナルを活用
   if (player.isNapoleon) {
-    const adjutant = gameState.players.find((p) => p.isAdjutant)
+    // 未公開の副官は推定で特定する（findPresumedAdjutant のコメント参照）
+    const adjutant = findPresumedAdjutant(gameState, player.id)
     if (adjutant) {
       const adjutantSignals = partnerSignals.filter(
         (s) => s.playerId === adjutant.id
