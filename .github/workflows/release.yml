@@ -2,10 +2,15 @@ name: Release
 
 # 旧 production-deploy.yml + auto-release.yml を統合したワークフロー。
 #
-# - build-and-test: main への push と、リリース PR の更新時（workflow_dispatch）に実行
+# - build-and-test: main への push と、workflow_dispatch（リリース PR の更新時、
+#   自動マージ後の release-auto-merge.yml）に実行
 # - deploy-notification: main への push 時のみ、build-and-test 成功後に実行
-# - create-release: main への push 時のみ、build-and-test 成功後に
-#   タグ作成 → GitHub Release 作成 → マージ済みリリース PR へ完了コメント
+# - create-release: main への push 時、または main を ref にした workflow_dispatch で
+#   inputs.create_release が true のとき（release-auto-merge.yml が、GITHUB_TOKEN のマージは
+#   push 起動の workflow を起動しないために起こす）、build-and-test 成功後に
+#   タグ作成 → GitHub Release 作成 → マージ済みリリース PR へ完了コメント。
+#   release-guard が、expected_sha の不一致（失敗）と、同じコミットにタグが既にある場合
+#   （スキップ）を先に判定する
 #   （旧 auto-release.yml は build-and-test と無関係に並走していたが、
 #   ビルド・テストが通ったコミットにだけタグを打つよう依存させた）
 
@@ -18,7 +23,18 @@ on:
   # pull_request で起動しないのは、Dependabot 自動マージ（GITHUB_TOKEN）で develop が
   # 進むとリリース PR の synchronize が github-actions[bot] 起点になり、
   # "workflows awaiting approval" で止まるため（GITHUB_TOKEN の dispatch は止まらない）
+  # create_release / expected_sha は release-auto-merge.yml が自動マージ後に渡す。
+  # e2e-develop.yml の dispatch は入力なしなので、create-release は動かない
   workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Create the tag and GitHub Release (main only)"
+        type: boolean
+        default: false
+      expected_sha:
+        description: "Fail unless the dispatched commit is this SHA (merge commit of the release PR)"
+        type: string
+        default: ""
 
 # タグ作成・GitHub Release 作成を途中で打ち切らないよう、キャンセルはしない（直列化のみ）
 concurrency:
@@ -141,10 +157,45 @@ jobs:
           echo "🔗 Production URL: https://napoleon-game.vercel.app"
           echo "✅ All tests passed"
 
+  # タグ作成の前提確認。dispatch 経由の create-release のためのもの（push でも同じ確認を通す）
+  release-guard:
+    runs-on: ubuntu-slim
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.create_release))
+    permissions:
+      contents: read
+    outputs:
+      skip: ${{ steps.guard.outputs.skip }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check expected SHA and existing tag
+        id: guard
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          # マージ後に main が進んでいたら、違うコミットにタグを打たない
+          if [ -n "$EXPECTED_SHA" ] && [ "$EXPECTED_SHA" != "$GITHUB_SHA" ]; then
+            echo "::error::Dispatched commit ${GITHUB_SHA} is not the expected ${EXPECTED_SHA}; not creating a release."
+            exit 1
+          fi
+          # push 起動の create-release と二重にタグを打たない
+          if [ -n "$(git tag --points-at HEAD 'v*')" ]; then
+            echo "HEAD already has a release tag: $(git tag --points-at HEAD 'v*' | tr '\n' ' ')"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
   create-release:
     runs-on: ubuntu-slim
-    needs: [build-and-test]
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [build-and-test, release-guard]
+    if: needs.release-guard.outputs.skip == 'false'
     permissions:
       contents: write
       pull-requests: write

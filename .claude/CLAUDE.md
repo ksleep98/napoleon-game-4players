@@ -297,6 +297,21 @@ GitHubリポジトリの設定をTerraformで管理し、VCS-driven workflowで�
   ただし赤い PR は、develop がその PR の最後のコミットより後に進んでいれば 1 回だけ
   `@dependabot rebase` を自動で依頼する（develop 側の修正で直る場合があるため。#661）。
   rebase 後も赤ければ手動対応
+- リリース PR（develop → main）→ **自動**（24 時間 soak）。
+  `.github/workflows/release-auto-merge.yml` が、全チェック green（`Terraform Cloud/*` の
+  status だけ無視）・`e2e-develop` と `release / build-and-test`（python 関連の差分があれば
+  `python / lint + security` も）が成功・develop の先頭コミットが 24 時間以上前、のときに
+  `--merge --match-head-commit` でマージする（main の ruleset は squash 不可）。
+  判定は `.github/scripts/release-auto-merge.sh`。**止めるには PR を draft にする**
+  （Ready for review で自動再開）。
+  トリガーは `workflow_run`（E2E Develop Tests / CodeQL）と `retry-later` の再起動の連鎖
+  （Release / Python は dispatch 起動で `workflow_run` を起動しない）。
+  `terraform/`・`supabase/`・`.github/workflows/`・`*.sql` に差分がある、変更ファイルが 100 超、
+  必須チェックが head から 6 時間揃わない、の PR は手動マージ（PR にコメントが付く）。
+  マージ後は release.yml を `create_release=true` で dispatch（タグ・Release 作成）し、
+  `production-smoke.yml` が本番トップページの 200 を確認する（失敗時は Issue を作る）。
+  **受け入れているリスク**: 本番反映に人の確認が入らない。歯止めは Dependabot の 7 日ルール・
+  24 時間 soak・draft スイッチ・差分による手動化
 - 自分の PR → `ci-pipeline` が通ればそのままマージ可。develop との衝突や、develop 側の
   変更との組み合わせが気になるときは develop を取り込んで push（ただし
   [ブランチクリーンアップ](#ブランチクリーンアップ手動実行のみ)の事故歴に注意）

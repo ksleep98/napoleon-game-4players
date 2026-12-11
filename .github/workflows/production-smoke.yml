@@ -1,0 +1,91 @@
+name: Production Smoke
+
+# 本番（Vercel の Production 環境）のデプロイ後に、トップページが 200 を返すか確認する。
+# リリース PR の自動マージ（release-auto-merge.yml）の後始末。マージ → Vercel が main を
+# デプロイ → deployment_status で起動、という流れ。
+#
+# - デプロイが成功したら: エイリアス（vercel.json の alias）に対してリトライ付きで GET
+# - デプロイが失敗・エラーのとき、または 200 にならないとき: Issue を作る
+#   （github-actions[bot] が作った同じタイトルの open な Issue があれば作らない。
+#   他人が同名の Issue を立てても確認の通知が止まらないよう、作成者で絞る）
+# - Vercel 以外が作った deployment / status では動かさない（e2e-develop.yml と同じ）
+#
+# 確認するのはトップページの 200 だけ。トップページは Supabase を使わないので、
+# 本番の Supabase が止まっていても結果に影響しない（Supabase は確認しない）。
+
+on:
+  deployment_status:
+
+permissions:
+  contents: read
+
+env:
+  PRODUCTION_URL: "https://napoleon-game.vercel.app/"
+  ISSUE_TITLE: "Production smoke check failed"
+
+jobs:
+  smoke:
+    # Vercel の deployment_status は queued / in_progress 等も届くので、終わった状態だけ見る
+    if: >-
+      github.event.deployment.environment == 'Production' &&
+      github.event.deployment.creator.login == 'vercel[bot]' &&
+      github.event.deployment_status.creator.login == 'vercel[bot]' &&
+      contains(fromJSON('["success","failure","error"]'), github.event.deployment_status.state)
+    runs-on: ubuntu-latest
+    concurrency:
+      group: production-smoke-${{ github.event.deployment.sha }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Check the production top page
+        id: check
+        env:
+          DEPLOY_STATE: ${{ github.event.deployment_status.state }}
+          MAX_ATTEMPTS: "10"
+          RETRY_SECONDS: "30"
+        run: |
+          if [ "$DEPLOY_STATE" != "success" ]; then
+            echo "failed=true" >> "$GITHUB_OUTPUT"
+            echo "reason=Vercel reported the Production deployment as ${DEPLOY_STATE}." >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # エイリアスの切り替え・CDN の反映に少しかかることがあるのでリトライする
+          status="000"
+          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
+            status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "$PRODUCTION_URL" || echo "000")
+            echo "attempt ${attempt}/${MAX_ATTEMPTS}: HTTP ${status}"
+            if [ "$status" = "200" ]; then
+              echo "failed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            [ "$attempt" -lt "$MAX_ATTEMPTS" ] && sleep "$RETRY_SECONDS"
+          done
+          echo "failed=true" >> "$GITHUB_OUTPUT"
+          echo "reason=${PRODUCTION_URL} did not return HTTP 200 (last status: ${status})." >> "$GITHUB_OUTPUT"
+
+      - name: Open an issue when the check failed
+        if: steps.check.outputs.failed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          REASON: ${{ steps.check.outputs.reason }}
+          SHA: ${{ github.event.deployment.sha }}
+          TARGET_URL: ${{ github.event.deployment_status.target_url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          open=$(gh issue list --state open --author app/github-actions --limit 100 --json title \
+            --jq "[.[] | select(.title == \"${ISSUE_TITLE}\")] | length")
+          if [ "$open" != "0" ]; then
+            echo "An open issue titled '${ISSUE_TITLE}' already exists; not opening another."
+            exit 0
+          fi
+          gh issue create --title "$ISSUE_TITLE" --body "${REASON}
+
+          - Commit: ${SHA}
+          - Deployment: ${TARGET_URL}
+          - Run: ${RUN_URL}
+
+          本番の状態を確認してください。問題が解消したらこの Issue を閉じてください。"

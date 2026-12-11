@@ -417,7 +417,7 @@ jobs:
           echo "- **Source Branch**: \`develop\`" >> pr_body.md
           echo "- **Target Branch**: \`main\`" >> pr_body.md
           echo "- **E2E Tests**: ✅ Passed on develop environment" >> pr_body.md
-          echo "- **Auto-merge**: Ready for production deployment" >> pr_body.md
+          echo "- **Auto-merge**: 全チェックが通り、develop の先頭が 24 時間経つと自動でマージされます。止めるには draft にしてください（terraform/・supabase/・*.sql に差分がある場合は手動マージ）" >> pr_body.md
           echo "" >> pr_body.md
           echo "---" >> pr_body.md
           echo "" >> pr_body.md
