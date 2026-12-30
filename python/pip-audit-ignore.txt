@@ -6,3 +6,4 @@
 PYSEC-2026-4403 2027-01-12 orjson: no fixed release yet (latest 3.13.0 affected), pulled in by gradio
 PYSEC-2026-4405 2027-01-12 orjson: no fixed release yet (latest 3.13.0 affected), pulled in by gradio
 PYSEC-2026-4406 2027-01-12 orjson: no fixed release yet (latest 3.13.0 affected), pulled in by gradio
+CVE-2026-137940 2027-01-27 pillow: no fixed release yet (latest 13.0.0 affected); ImageMath is not used in python/
