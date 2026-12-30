@@ -172,7 +172,13 @@ published_at() {
 
 now=$(date -u +%s)
 young=()
+# Python の extras（uvicorn[standard] など）。コミットメッセージには付いたまま載るが、
+# 公開日は本体のパッケージ名で調べる
+extras_re='^([A-Za-z0-9._-]+)\[[A-Za-z0-9._,-]+\]$'
 while read -r name ver; do
+  if [ "$ecosystem" != npm_and_yarn ] && [[ "$name" =~ $extras_re ]]; then
+    name="${BASH_REMATCH[1]}"
+  fi
   # 名前・版はメッセージ・差分由来なので、URL に埋め込む前に文字種を制限する
   if ! [[ "$name" =~ ^[A-Za-z0-9@][A-Za-z0-9@._-]*(/[A-Za-z0-9._-]+)?$ && "$ver" =~ ^[A-Za-z0-9][A-Za-z0-9.+_-]*$ ]] ||
     [[ "$name" == *..* ]]; then
